@@ -112,7 +112,7 @@ const CONFIG = {
   EXACT: { row: 26, col: "D" },        /* risultati esatti delle 14 partite: D26:Q26 */
   TABMODE: { row: 60, col: "C" },     /* visibilità del tabulato (come in index.html): vuoto/auto, mostra, nascondi */
   PRON: { row: 60, col: "G" },        /* G60: «chiusi» = pronostici chiusi */
-  SKIP: /final|interm|premi|vincit|\bins\b/i,   /* fogli che non sono tabulati */
+  SKIP: /final|interm|premi|vincit|\b(ins|log|jolly|inserimento|controllo)\b/i,   /* fogli che non sono tabulati: non vengono scaricati */
   REFRESH: 60                          /* secondi tra un aggiornamento e l'altro */
 };
 const colIdx = L => String(L).toUpperCase().split("").reduce((a,c)=>a*26+c.charCodeAt(0)-64, 0) - 1;
@@ -296,6 +296,23 @@ const saveSel = () => { try{ localStorage.setItem(SELKEY, JSON.stringify([...ST.
 const curTab = () => ST.tabs.find(x=>x.id===ST.sel);
 
 /* ==================== CARICAMENTO ==================== */
+/* legge più fogli insieme (al massimo n alla volta), nello stesso ordine */
+async function pool(items, n, fn){
+  const out = new Array(items.length); let i = 0;
+  await Promise.all(Array.from({length:Math.min(n, items.length)}, async ()=>{
+    while(i < items.length){ const k = i++; try{ out[k] = {ok:true, v:await fn(items[k], k)}; }catch(e){ out[k] = {ok:false, e}; } }
+  }));
+  return out;
+}
+/* ricordo quali fogli sono tabulati (e quali ho già scartato): dalle volte successive non rileggo tutto */
+const TABKEY = "toto_cmp_tabs";
+const readTabCache = () => { try{ const j = JSON.parse(localStorage.getItem(TABKEY)||"null"); return j && j.v===1 && Date.now()-j.t < 7*864e5 ? j : null; }catch(e){ return null; } };
+const writeTabCache = c => { try{ localStorage.setItem(TABKEY, JSON.stringify(Object.assign({v:1, t:Date.now()}, c))); }catch(e){} };
+const tabItem = (gid, name, d, num) => {
+  const n = num || (d && +d.concNum) || +(String(name).match(/\d+/)||[0])[0] || 0;
+  return {id:"g:"+gid, gid, name, label:n?"Concorso "+n:name, num:n, data:d||null};
+};
+
 async function loadAll(){
   try{
     const found = [];
@@ -310,25 +327,31 @@ async function loadAll(){
         });
       }
     }catch(e){}
-    /* 2) fogli pubblicati */
-    const sheets = await discover();
-    for(const sh of sheets){
-      if(CONFIG.SKIP.test(sh.name)) continue;
-      try{
-        const d = parseTab(await csv(sh.gid));
-        if(!d) continue;
-        const n = +d.concNum || +(String(sh.name).match(/\d+/)||[0])[0] || 0;
-        const k = found.findIndex(x=>n && x.num===n);
-        const item = {id:"g:"+sh.gid, label:n?"Concorso "+n:sh.name, num:n, data:d};
-        if(k>=0) found[k] = item; else found.push(item);
-      }catch(e){}
+    /* 2) fogli pubblicati: dalla memoria, e solo se serve (prima volta o ogni 10 minuti) rileggo l'elenco */
+    const cache = readTabCache();
+    const tabs = [], known = new Set(cache ? cache.known : []);
+    if(cache) cache.tabs.forEach(x=>{ const old = ST.tabs.find(y=>y.id==="g:"+x.gid); tabs.push(old && old.data ? old : tabItem(x.gid, x.name, null, x.num)); });
+    if(!cache || Date.now()-(cache.td||0) > 10*60000){
+      const sheets = await discover();
+      const todo = sheets.filter(sh=>!CONFIG.SKIP.test(sh.name) && !known.has(sh.gid));
+      const rr = await pool(todo, 4, async sh=>parseTab(await csv(sh.gid)));         /* più fogli insieme */
+      rr.forEach((r,i)=>{
+        known.add(todo[i].gid);
+        if(r.ok && r.v) tabs.push(tabItem(todo[i].gid, todo[i].name, r.v));
+        else if(!r.ok) known.delete(todo[i].gid);                                      /* errore di rete: lo riprovo la prossima volta */
+      });
+      writeTabCache({td:Date.now(), known:[...known], tabs:tabs.map(x=>({gid:x.gid, name:x.name, num:x.num}))});
     }
+    if(!tabs.length && !found.length) throw new Error("nessun tabulato trovato nel foglio pubblicato");
+    tabs.forEach(item=>{
+      const k = found.findIndex(x=>item.num && x.num===item.num);
+      if(k>=0) found[k] = item; else found.push(item);
+    });
     found.sort((a,b)=>b.num-a.num || a.label.localeCompare(b.label,"it"));
-    if(!found.length) throw new Error("nessun tabulato trovato nel foglio pubblicato");
-    /* se un concorso era già caricato conservo i suoi dati letti dall'archivio */
+    /* se un concorso era già caricato conservo i suoi dati */
     found.forEach(x=>{ const o = ST.tabs.find(y=>y.id===x.id); if(o && !x.data && o.data) x.data = o.data; });
     ST.tabs = found;
-    if(!ST.sel || !found.some(x=>x.id===ST.sel)) ST.sel = (found.find(x=>x.data)||found[0]).id;
+    if(!ST.sel || !found.some(x=>x.id===ST.sel)) ST.sel = found[0].id;
     ST.err = "";
     ST.time = new Date().toLocaleTimeString("it-IT",{hour:"2-digit",minute:"2-digit"});
   }catch(e){ ST.err = e.message; }
@@ -337,15 +360,26 @@ async function loadAll(){
   const c0 = curTab(); if(c0 && c0.data) c0.sig = JSON.stringify(c0.data);
   fillSelect(); render();
 }
+/* legge i dati del concorso aperto solo quando serve (foglio pubblicato o archivio dello script) */
 async function ensureData(){
-  const c = curTab(); if(!c || c.data || !c.archive) return;
+  const c = curTab(); if(!c || c.data) return;
   try{
-    const wu = CONFIG.WEBAPP;
-    const j = JSON.parse(await getText(wu+(wu.includes("?")?"&":"?")+"action=archive&name="+encodeURIComponent(c.archive)+"&t="+Date.now()));
-    if(!j.ok) throw new Error(j.error||"errore");
-    const d = parseTab(j.rows); if(!d) throw new Error("formato non riconosciuto");
-    c.data = d; ST.err = "";
-  }catch(e){ ST.err = "non riesco a leggere "+c.label+": "+e.message; }
+    if(c.gid){
+      const d = parseTab(await csv(c.gid)); if(!d) throw new Error("formato non riconosciuto");
+      c.data = d;
+    }else if(c.archive){
+      const wu = CONFIG.WEBAPP;
+      const j = JSON.parse(await getText(wu+(wu.includes("?")?"&":"?")+"action=archive&name="+encodeURIComponent(c.archive)+"&t="+Date.now()));
+      if(!j.ok) throw new Error(j.error||"errore");
+      const d = parseTab(j.rows); if(!d) throw new Error("formato non riconosciuto");
+      c.data = d;
+    }
+    ST.err = "";
+    if(c.data && !c.sig) c.sig = JSON.stringify(c.data);
+  }catch(e){
+    ST.err = "non riesco a leggere "+c.label+": "+e.message;
+    try{ localStorage.removeItem(TABKEY); }catch(e2){}      /* al prossimo avvio rifaccio la ricerca dei fogli */
+  }
 }
 function fillSelect(){
   const s = $("tsel");

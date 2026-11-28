@@ -277,6 +277,7 @@ details.gr.win .ch span{background:rgba(255,212,0,.25);font-weight:700}
     <button class="di" id="dRis"><span>⚽</span>Inserisci risultati</button>
     <div class="dsep">App</div>
     <button class="di" id="dFull"><span>⛶</span>Schermo intero</button>
+    <button class="di" id="dDbg"><span>🛠</span>Diagnostica</button>
     <div id="inst"><span id="inst_t">📲 Aggiungi la pagina alla schermata Home</span><button class="ib full" id="inst_b">Installa</button><button class="ib" id="inst_x">✕</button></div>
     <div id="dAdmin" style="display:none">
       <div class="dsep">Admin</div>
@@ -430,7 +431,7 @@ const CONFIG = {
   /* risultati esatti dei 14 incontri: riga 26, da D a Q (D26:Q26). Gli 1/X/2 stanno in C3:C16, le squadre in B3:B16 */
   EXACT: { row: 26, col: "D" },
   /* indirizzo del modulo (Apps Script, finisce con /exec): se lo scrivi qui non devi più inserirlo nella pagina */
-  WEBAPP: "https://script.google.com/macros/s/AKfycbxrv61X8wY7SbC712YyclaJL1UzNsAmrtpzTQltz9k0y_9vJCOZEEU_9WLezVQsOuQS/exec",
+  WEBAPP: "https://script.google.com/macros/s/AKfycbyV5pZM-EMC2jBLHJu3w5ZI9QuZdNIXdKfE_7bQe9PI1QBrpgrYuIF-H4eivgB7MSyC/exec",
   /* link al modulo per inserire i pronostici (cambia ogni settimana). Si aggiorna dal pannello Admin e viene salvato nel foglio (riga 60, colonna B).
      Se la cella è vuota si usa FORM_URL (facoltativo, puoi lasciarlo vuoto). */
   FORM: { row: 60, col: "B" },
@@ -693,23 +694,78 @@ async function loadPremiExt(){
     S.premi = {live:true, data:d}; S.premiErr = "";
   }catch(e){ S.premiErr = e.message; }
 }
+/* fogli che non sono mai tabulati/classifiche (log, controllo jolly, inserimento righe, «C12 ins»): non vengono nemmeno scaricati */
+const SKIP_NAMES = /\b(log|ins|jolly|inserimento|controllo)\b/i;
+/* legge più elementi insieme (al massimo n alla volta); restituisce [{ok,v|e}] nello stesso ordine */
+async function pool(items, n, fn){
+  const out = new Array(items.length); let i = 0;
+  await Promise.all(Array.from({length:Math.min(n, items.length)}, async ()=>{
+    while(i < items.length){ const k = i++; try{ out[k] = {ok:true, v:await fn(items[k], k)}; }catch(e){ out[k] = {ok:false, e}; } }
+  }));
+  return out;
+}
+/* ricordo quali fogli sono tabulato/classifiche, così alle aperture successive non rileggo tutto l'elenco */
+function restoreMap(){
+  if(S.mapLoaded) return; S.mapLoaded = true;
+  try{
+    const j = JSON.parse(localStorage.getItem("toto_map")||"null");
+    if(j && j.v===1 && j.map && Date.now()-j.t < 7*864e5){
+      S.map = Object.assign({}, j.map); S.sheets = j.sheets || []; S.td = j.td || 0; Object.assign(S.skip, j.skip || {});
+      S.fromStore = {}; Object.keys(S.map).forEach(k=>{ S.fromStore[k] = true; });
+    }
+  }catch(e){}
+}
+function saveMap(){
+  try{ localStorage.setItem("toto_map", JSON.stringify({v:1, t:Date.now(), td:S.td||0, map:S.map||{}, sheets:S.sheets||[], skip:S.skip||{}})); }catch(e){}
+}
+/* in sottofondo (al massimo ogni 10 minuti) controllo se è comparso un foglio nuovo (es. «C13 Tab») leggendo solo quelli mai visti */
+async function checkNewSheets(){
+  let list; try{ list = await discover(); }catch(e){ return; }
+  S.td = Date.now();
+  const known = new Set((S.sheets||[]).map(x=>x.gid));
+  const fresh = list.filter(x=>!known.has(x.gid) && !SKIP_NAMES.test(x.name));
+  S.sheets = list; saveMap();
+  if(!fresh.length) return;
+  const rr = await pool(fresh, 4, async sh=>({sh, c:classify(await csv(sh.gid))}));
+  let changed = false;
+  rr.forEach((r,i)=>{
+    if(!r.ok || !r.v.c){ S.skip[fresh[i].gid] = Date.now(); return; }
+    const sh = r.v.sh, k = r.v.c[0], d = r.v.c[1];
+    if(k==="premi" && CONFIG.PREMI_SHEET_ID) return;
+    if(k==="tabulato"){
+      const n = Math.max(+(d && d.concNum)||0, +(String(sh.name).match(/\d+/)||[0])[0]||0);
+      if(n > (+S.tabulato.data.concNum||0)){ S.map.tabulato = sh.gid; S.tabulato = {live:true, data:d}; changed = true; }
+    }else if(CONFIG.NAMES[k] && CONFIG.NAMES[k].test(sh.name) && S.map[k]!==sh.gid){ S.map[k] = sh.gid; S[k] = {live:true, data:d}; changed = true; }
+  });
+  if(changed){ saveMap(); S.sig = ""; await loadAll(); }
+}
 async function loadAllInner(){
   await loadPremiExt();
   const KS = ["finale","intermedia","tabulato"].concat(CONFIG.PREMI_SHEET_ID ? [] : ["premi"]), errs = [], fresh = {};
   const parsers = {finale:parseFinale, intermedia:parseInter, tabulato:parseTab, premi:parsePremi};
+  restoreMap();
   if(!S.map) S.map = {};
   KS.forEach(k=>{ if(CONFIG.GID[k]) S.map[k] = CONFIG.GID[k]; });
   const missing = KS.filter(k=>!S.map[k]);
   if(missing.length){
-    if(!S.sheets.length) S.sheets = await discover();
-    const cand = {};
+    if(!S.sheets.length){ S.sheets = await discover(); S.td = Date.now(); }
+    const cand = {}, todo = [];
+    (S.dbgSheets = S.dbgSheets || {});
     for(const sh of S.sheets){
       if(Object.values(S.map).includes(sh.gid)) continue;
+      if(SKIP_NAMES.test(sh.name)){ S.dbgSheets[sh.gid] = sh.name+" → saltato per nome (non scaricato)"; continue; }
       if(S.skip[sh.gid] && Date.now()-S.skip[sh.gid] < 30*60000) continue;     /* foglio già visto e non utile: lo ricontrollo ogni 30 minuti */
-      try{
-        const c = classify(await csv(sh.gid));
+      todo.push(sh);
+    }
+    const rr = await pool(todo, 4, async sh=>{ const rw = await csv(sh.gid); return {rw, c:classify(rw)}; });   /* più fogli insieme */
+    for(let i=0;i<todo.length;i++){
+      const sh = todo[i], r = rr[i];
+      if(!r.ok){ S.lastErr = "gid "+sh.gid+": "+(r.e && r.e.message); continue; }
+      {
+        const rw = r.v.rw, c = r.v.c;
+        S.dbgSheets[sh.gid] = sh.name+" → "+(c ? c[0]+(c[0]==="tabulato" ? " (concorso "+(c[1].concNum||"?")+", "+c[1].partite.length+" partite, "+c[1].part.length+" partecipanti)" : "") : "NON riconosciuto ("+rw.length+" righe)");
         if(c) (cand[c[0]] = cand[c[0]] || []).push({gid:sh.gid, name:sh.name, data:c[1]}); else S.skip[sh.gid] = Date.now();
-      }catch(e){ S.lastErr = "gid "+sh.gid+": "+e.message; }
+      }
     }
     for(const k of missing){
       const list = cand[k] || [];
@@ -719,16 +775,21 @@ async function loadAllInner(){
       if(pick){ S.map[k]=pick.gid; S[k]={live:true, data:pick.data}; fresh[k]=true; }
     }
   }
+  const toRead = KS.filter(k=>!fresh[k] && S.map[k]);
+  const got = {};
+  (await Promise.all(toRead.map(async k=>{          /* le letture dei fogli noti partono tutte insieme */
+    try{ const d = parsers[k](await csv(S.map[k])); if(!d) throw new Error("formato non riconosciuto"); return {k, d}; }
+    catch(e){ return {k, e}; }
+  }))).forEach(r=>{ got[r.k] = r; });
   for(const k of KS){
     if(fresh[k]) continue;
-    const gid = S.map[k];
-    if(!gid){ if(k!=="premi") errs.push(k+": foglio non riconosciuto"+(S.lastErr?" ("+S.lastErr+")":"")); continue; }
-    try{
-      const d = parsers[k](await csv(gid));
-      if(!d) throw new Error("formato non riconosciuto");
-      S[k] = {live:true, data:d};
-    }catch(e){ if(k!=="premi") errs.push(k+": "+e.message); }
+    if(!S.map[k]){ if(k!=="premi") errs.push(k+": foglio non riconosciuto"+(S.lastErr?" ("+S.lastErr+")":"")); continue; }
+    const r = got[k];
+    if(r.d){ S[k] = {live:true, data:r.d}; continue; }
+    if(k!=="premi") errs.push(k+": "+r.e.message);
+    if(S.fromStore && S.fromStore[k]){ delete S.map[k]; delete S.fromStore[k]; S.sheets = []; S.retry = true; }   /* il foglio ricordato non va più: rifaccio la ricerca */
   }
+  if(S.retry && !S.retried){ S.retried = true; S.retry = false; return await loadAllInner(); }
   if(errs.length && S.discErr) S.sheets = [];   /* riprova la ricerca al prossimo giro */
   S.err = errs.join(" • ");
   S.time = new Date().toLocaleTimeString("it-IT",{hour:"2-digit",minute:"2-digit"});
@@ -738,6 +799,28 @@ async function loadAllInner(){
   if(changed) saveCache();
   const first = !S.ready; S.ready = true;
   if(changed || first) render(); else refreshInfo();
+  saveMap();
+  dbgPanel();
+  if(S.sheets.length && Date.now()-(S.td||0) > 10*60000 && !S.checking){ S.checking = true; checkNewSheets().finally(()=>{ S.checking = false; }); }
+}
+/* pannello di diagnostica: da menu («Diagnostica»), oppure con ?debug / #debug nell'indirizzo */
+function dbgOn(){ try{ return localStorage.getItem("toto_dbg")==="1" || /debug/.test(location.search+location.hash); }catch(e){ return /debug/.test(location.search+location.hash); } }
+function dbgPanel(){
+  let b = document.getElementById("dbgp");
+  if(!dbgOn()){ if(b) b.remove(); return; }
+  if(!b){
+    b = document.createElement("div"); b.id = "dbgp";
+    b.style.cssText = "position:fixed;left:0;right:0;bottom:0;z-index:99;max-height:45%;overflow:auto;background:#000e;color:#9f9;font:11px/1.45 monospace;padding:8px 10px 8px;white-space:pre-wrap";
+    document.body.appendChild(b);
+  }
+  const ti = S.tabulato && S.tabulato.data && S.tabulato.data.part ? tabInfo() : null;
+  const td = S.tabulato && S.tabulato.data;
+  b.textContent = "DIAGNOSTICA (tocca il menu → Diagnostica per chiuderla)\nfogli letti:\n" + (Object.values(S.dbgSheets||{}).join("\n") || "(nessuno letto in questa sessione: uso l'elenco dei fogli ricordato)") +
+    "\ntabulato in uso: " + (S.map && S.map.tabulato ? "gid "+S.map.tabulato : "nessuno") +
+    (td && td.partite ? " · concorso "+(td.concNum||"?")+" · "+td.partite.length+" partite · "+td.part.length+" partecipanti" : "") +
+    (ti ? "\nmodalità: "+ti.mode+" · pronostici chiusi: "+pronClosed()+" · tabulato visibile: "+ti.visible : "") +
+    "\nversione pagina: lettura veloce (fogli ricordati, in parallelo)" +
+    "\nerrori: " + (S.err || "nessuno");
 }
 async function loadAll(){
   try{ await loadAllInner(); }
@@ -928,16 +1011,19 @@ async function scanTabs(){
     if(!S.sheets.length) S.sheets = await discover();
     const curGid = S.map && S.map.tabulato, mapped = Object.values(S.map||{});
     const cache = Object.assign({}, S.tabCache), list = [];
+    const todo = [];
     for(const sh of S.sheets){
       if(sh.gid===curGid || mapped.includes(sh.gid)) continue;
+      if(SKIP_NAMES.test(sh.name)) continue;
       if(S.skip[sh.gid] && Date.now()-S.skip[sh.gid] < 30*60000) continue;
       if(cache[sh.gid]){ const d0 = cache[sh.gid].data; list.push({gid:sh.gid, name:sh.name, num:+d0.concNum||0, label:d0.concNum ? "Concorso "+d0.concNum : sh.name, cur:false}); continue; }
-      try{
-        const d = parseTab(await csv(sh.gid));
-        if(d && (d.part.length>=3 || d.partite.length>=8)){ cache[sh.gid] = {data:d}; list.push({gid:sh.gid, name:sh.name, num:+d.concNum||0, label:d.concNum ? "Concorso "+d.concNum : sh.name, cur:false}); }
-        else S.skip[sh.gid] = Date.now();
-      }catch(e){}
+      todo.push(sh);
     }
+    (await pool(todo, 4, async sh=>parseTab(await csv(sh.gid)))).forEach((r,i)=>{
+      const sh = todo[i]; if(!r.ok) return; const d = r.v;
+      if(d && (d.part.length>=3 || d.partite.length>=8)){ cache[sh.gid] = {data:d}; list.push({gid:sh.gid, name:sh.name, num:+d.concNum||0, label:d.concNum ? "Concorso "+d.concNum : sh.name, cur:false}); }
+      else S.skip[sh.gid] = Date.now();
+    });
     const cd = S.tabulato.data;
     list.push({gid:curGid||"cur", name:"corrente", num:+cd.concNum||0, label:cd.concNum ? "Concorso "+cd.concNum : "Concorso attuale", cur:true});
     list.sort((a,b)=>(b.num-a.num) || (b.cur-a.cur) || String(a.label).localeCompare(String(b.label),"it"));
@@ -1521,6 +1607,7 @@ $("bSrch").onclick = ()=>{
   if(open){ $("q").value=""; render(); } else $("q").focus();
 };
 $("q").addEventListener("input", render);
+$("dDbg").onclick = ()=>{ closeDrawer(); try{ localStorage.setItem("toto_dbg", dbgOn() && localStorage.getItem("toto_dbg")==="1" ? "0" : "1"); }catch(e){} dbgPanel(); };
 $("dFull").onclick = ()=>{ closeDrawer(); const el=document.documentElement;
   if(document.fullscreenElement) document.exitFullscreen(); else (el.requestFullscreen||el.webkitRequestFullscreen).call(el); };
 
