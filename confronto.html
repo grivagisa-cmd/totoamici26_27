@@ -313,21 +313,30 @@ const tabItem = (gid, name, d, num) => {
   return {id:"g:"+gid, gid, name, label:n?"Concorso "+n:name, num:n, data:d||null};
 };
 
+/* concorsi precedenti dallo script (Apps Script è lento): si leggono in sottofondo e si ricordano per la volta dopo */
+const ARCHKEY = "toto_cmp_arch", LASTKEY = "toto_cmp_last";
+const readArch = () => { try{ const a = JSON.parse(localStorage.getItem(ARCHKEY)||"[]"); return Array.isArray(a) ? a : []; }catch(e){ return []; } };
+const archItem = a => ({id:"s:"+a.name, label:a.num?"Concorso "+a.num:a.name, num:a.num, data:null, archive:a.name});
+async function fetchArchive(){
+  const wu = CONFIG.WEBAPP; if(!wu) return null;
+  try{
+    const j = JSON.parse(await getText(wu+(wu.includes("?")?"&":"?")+"action=archive&t="+Date.now()));
+    if(j.ok && Array.isArray(j.list)) return j.list.map(x=>({name:x.name, num:+((String(x.conc).match(/\d+/)||[""])[0])||0}));
+  }catch(e){}
+  return null;
+}
+function mergeTabs(published, arch){
+  const out = published.slice();
+  arch.forEach(a=>{ const it = archItem(a); if(!(it.num && out.some(x=>x.num===it.num))) out.push(it); });
+  out.sort((a,b)=>b.num-a.num || a.label.localeCompare(b.label,"it"));
+  return out;
+}
+const keepData = (list, old) => { list.forEach(x=>{ const o = old.find(y=>y.id===x.id); if(o && !x.data && o.data){ x.data = o.data; x.sig = o.sig; x.stale = o.stale; } }); return list; };
+const saveLast = c => { try{ if(c && c.data) localStorage.setItem(LASTKEY, JSON.stringify({id:c.id, d:c.data})); }catch(e){} };
+
 async function loadAll(){
   try{
-    const found = [];
-    /* 1) archivio dello script: vede anche i concorsi nascosti (letti solo quando li scegli) */
-    try{
-      const wu = CONFIG.WEBAPP;
-      if(wu){
-        const j = JSON.parse(await getText(wu+(wu.includes("?")?"&":"?")+"action=archive&t="+Date.now()));
-        if(j.ok && Array.isArray(j.list)) j.list.forEach(x=>{
-          const n = +((String(x.conc).match(/\d+/)||[""])[0])||0;
-          found.push({id:"s:"+x.name, label:n?"Concorso "+n:x.name, num:n, data:null, archive:x.name});
-        });
-      }
-    }catch(e){}
-    /* 2) fogli pubblicati: dalla memoria, e solo se serve (prima volta o ogni 10 minuti) rileggo l'elenco */
+    /* fogli pubblicati: dalla memoria, e solo se serve (prima volta o ogni 10 minuti) rileggo l'elenco */
     const cache = readTabCache();
     const tabs = [], known = new Set(cache ? cache.known : []);
     if(cache) cache.tabs.forEach(x=>{ const old = ST.tabs.find(y=>y.id==="g:"+x.gid); tabs.push(old && old.data ? old : tabItem(x.gid, x.name, null, x.num)); });
@@ -342,14 +351,8 @@ async function loadAll(){
       });
       writeTabCache({td:Date.now(), known:[...known], tabs:tabs.map(x=>({gid:x.gid, name:x.name, num:x.num}))});
     }
-    if(!tabs.length && !found.length) throw new Error("nessun tabulato trovato nel foglio pubblicato");
-    tabs.forEach(item=>{
-      const k = found.findIndex(x=>item.num && x.num===item.num);
-      if(k>=0) found[k] = item; else found.push(item);
-    });
-    found.sort((a,b)=>b.num-a.num || a.label.localeCompare(b.label,"it"));
-    /* se un concorso era già caricato conservo i suoi dati */
-    found.forEach(x=>{ const o = ST.tabs.find(y=>y.id===x.id); if(o && !x.data && o.data) x.data = o.data; });
+    const found = keepData(mergeTabs(tabs, readArch()), ST.tabs);
+    if(!found.length) throw new Error("nessun tabulato trovato nel foglio pubblicato");
     ST.tabs = found;
     if(!ST.sel || !found.some(x=>x.id===ST.sel)) ST.sel = found[0].id;
     ST.err = "";
@@ -357,12 +360,21 @@ async function loadAll(){
   }catch(e){ ST.err = e.message; }
   ST.loading = false;
   await ensureData();
-  const c0 = curTab(); if(c0 && c0.data) c0.sig = JSON.stringify(c0.data);
+  const c0 = curTab(); if(c0 && c0.data){ c0.sig = JSON.stringify(c0.data); saveLast(c0); }
   fillSelect(); render();
+  /* concorsi precedenti dallo script: in sottofondo, senza far aspettare la pagina */
+  fetchArchive().then(list=>{
+    if(!list) return;
+    try{ localStorage.setItem(ARCHKEY, JSON.stringify(list)); }catch(e){}
+    const cur = ST.sel;
+    ST.tabs = keepData(mergeTabs(ST.tabs.filter(x=>/^g:/.test(x.id)), list), ST.tabs);
+    if(!ST.tabs.some(x=>x.id===cur) && ST.tabs.length) ST.sel = ST.tabs[0].id;
+    fillSelect();
+  });
 }
-/* legge i dati del concorso aperto solo quando serve (foglio pubblicato o archivio dello script) */
+/* legge i dati del concorso aperto solo quando serve (o quando sono quelli ricordati e vanno aggiornati) */
 async function ensureData(){
-  const c = curTab(); if(!c || c.data) return;
+  const c = curTab(); if(!c || (c.data && !c.stale)) return;
   try{
     if(c.gid){
       const d = parseTab(await csv(c.gid)); if(!d) throw new Error("formato non riconosciuto");
@@ -374,8 +386,7 @@ async function ensureData(){
       const d = parseTab(j.rows); if(!d) throw new Error("formato non riconosciuto");
       c.data = d;
     }
-    ST.err = "";
-    if(c.data && !c.sig) c.sig = JSON.stringify(c.data);
+    c.stale = false; c.sig = JSON.stringify(c.data); ST.err = "";
   }catch(e){
     ST.err = "non riesco a leggere "+c.label+": "+e.message;
     try{ localStorage.removeItem(TABKEY); }catch(e2){}      /* al prossimo avvio rifaccio la ricerca dei fogli */
@@ -422,7 +433,7 @@ function renderChips(){
 
 function render(keepPanel){
   const app = $("app"), c = curTab();
-  $("st").textContent = ST.loading ? "Carico i dati…" : (ST.err ? "⚠️ "+ST.err : "🟢 dal foglio, ore "+ST.time);
+  $("st").textContent = ST.loading ? "Carico i dati…" : (ST.err ? "⚠️ "+ST.err : (c && c.stale ? "⏳ aggiorno dal foglio…" : "🟢 dal foglio, ore "+ST.time));
   if(!c || !c.data){
     app.innerHTML = '<div id="msg">'+(ST.loading ? "⏳ Carico i tabulati…" : "⚠️ Non riesco a leggere i dati."+(ST.err?"<br><small>"+esc(ST.err)+"</small>":"")+'<br><button class="bt" style="margin-top:12px" onclick="location.reload()">Riprova</button>')+'</div>';
     return;
@@ -499,6 +510,18 @@ function render(keepPanel){
 }
 
 /* ==================== AVVIO ==================== */
+/* disegno subito l'ultimo concorso visto (dati ricordati), poi li aggiorno dal foglio */
+(function instant(){
+  try{
+    const last = JSON.parse(localStorage.getItem(LASTKEY)||"null"), cache = readTabCache();
+    if(!last || !last.d || !cache || !cache.tabs.length) return;
+    ST.tabs = mergeTabs(cache.tabs.map(x=>tabItem(x.gid, x.name, null, x.num)), readArch());
+    const c = ST.tabs.find(x=>x.id===last.id); if(!c) return;
+    c.data = last.d; c.stale = true; c.sig = JSON.stringify(last.d);
+    ST.sel = c.id; ST.loading = false;
+    fillSelect(); render();
+  }catch(e){}
+})();
 loadAll();
 /* aggiornamento automatico: rilegge solo il concorso aperto e ridisegna solo se qualcosa è cambiato */
 async function refresh(){
@@ -510,7 +533,7 @@ async function refresh(){
     if(!d) return;
     const sig = JSON.stringify(d);
     ST.time = new Date().toLocaleTimeString("it-IT",{hour:"2-digit",minute:"2-digit"}); ST.err = "";
-    if(sig !== c.sig){ c.sig = sig; c.data = d; render(true); } else $("st").textContent = "🟢 dal foglio, ore "+ST.time;
+    if(sig !== c.sig){ c.sig = sig; c.data = d; c.stale = false; saveLast(c); render(true); } else $("st").textContent = "🟢 dal foglio, ore "+ST.time;
   }catch(e){}
 }
 setInterval(refresh, CONFIG.REFRESH*1000);
