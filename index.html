@@ -277,7 +277,6 @@ details.gr.win .ch span{background:rgba(255,212,0,.25);font-weight:700}
     <button class="di" id="dRis"><span>⚽</span>Inserisci risultati</button>
     <div class="dsep">App</div>
     <button class="di" id="dFull"><span>⛶</span>Schermo intero</button>
-    <button class="di" id="dDbg"><span>🛠</span>Diagnostica</button>
     <div id="inst"><span id="inst_t">📲 Aggiungi la pagina alla schermata Home</span><button class="ib full" id="inst_b">Installa</button><button class="ib" id="inst_x">✕</button></div>
     <div id="dAdmin" style="display:none">
       <div class="dsep">Admin</div>
@@ -803,8 +802,9 @@ async function loadAllInner(){
   dbgPanel();
   if(S.sheets.length && Date.now()-(S.td||0) > 10*60000 && !S.checking){ S.checking = true; checkNewSheets().finally(()=>{ S.checking = false; }); }
 }
-/* pannello di diagnostica: da menu («Diagnostica»), oppure con ?debug / #debug nell'indirizzo */
-function dbgOn(){ try{ return localStorage.getItem("toto_dbg")==="1" || /debug/.test(location.search+location.hash); }catch(e){ return /debug/.test(location.search+location.hash); } }
+/* pannello di diagnostica: nascosto, si apre solo con ?debug o #debug nell'indirizzo */
+try{ localStorage.removeItem("toto_dbg"); }catch(e){}
+function dbgOn(){ return /debug/.test(location.search+location.hash); }
 function dbgPanel(){
   let b = document.getElementById("dbgp");
   if(!dbgOn()){ if(b) b.remove(); return; }
@@ -815,7 +815,7 @@ function dbgPanel(){
   }
   const ti = S.tabulato && S.tabulato.data && S.tabulato.data.part ? tabInfo() : null;
   const td = S.tabulato && S.tabulato.data;
-  b.textContent = "DIAGNOSTICA (tocca il menu → Diagnostica per chiuderla)\nfogli letti:\n" + (Object.values(S.dbgSheets||{}).join("\n") || "(nessuno letto in questa sessione: uso l'elenco dei fogli ricordato)") +
+  b.textContent = "DIAGNOSTICA\nfogli letti:\n" + (Object.values(S.dbgSheets||{}).join("\n") || "(nessuno letto in questa sessione: uso l'elenco dei fogli ricordato)") +
     "\ntabulato in uso: " + (S.map && S.map.tabulato ? "gid "+S.map.tabulato : "nessuno") +
     (td && td.partite ? " · concorso "+(td.concNum||"?")+" · "+td.partite.length+" partite · "+td.part.length+" partecipanti" : "") +
     (ti ? "\nmodalità: "+ti.mode+" · pronostici chiusi: "+pronClosed()+" · tabulato visibile: "+ti.visible : "") +
@@ -1607,7 +1607,6 @@ $("bSrch").onclick = ()=>{
   if(open){ $("q").value=""; render(); } else $("q").focus();
 };
 $("q").addEventListener("input", render);
-$("dDbg").onclick = ()=>{ closeDrawer(); try{ localStorage.setItem("toto_dbg", dbgOn() && localStorage.getItem("toto_dbg")==="1" ? "0" : "1"); }catch(e){} dbgPanel(); };
 $("dFull").onclick = ()=>{ closeDrawer(); const el=document.documentElement;
   if(document.fullscreenElement) document.exitFullscreen(); else (el.requestFullscreen||el.webkitRequestFullscreen).call(el); };
 
