@@ -89,6 +89,13 @@ details.pp summary small{opacity:.55;font-weight:400}
 .conc b{font-size:18px}
 .tsel{margin-left:auto;background:rgba(255,255,255,.1);color:#fff;border:1px solid rgba(255,255,255,.3);border-radius:10px;padding:6px 8px;font-size:13px;font-family:inherit;max-width:60%}
 .tsel option{color:#000}
+.cch{display:flex;gap:8px;overflow-x:auto;padding:10px 12px 8px;scrollbar-width:none;-webkit-overflow-scrolling:touch;position:sticky;top:0;z-index:6;background:linear-gradient(180deg,#0a3a27 78%,rgba(10,58,39,0))}
+.cch::-webkit-scrollbar{display:none}
+.cc{flex:none;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;min-height:42px;border:1.5px solid rgba(255,255,255,.4);background:rgba(255,255,255,.1);color:#fff;border-radius:22px;padding:6px 16px;font:inherit;font-weight:800;font-size:15px;line-height:1.1;cursor:pointer;white-space:nowrap}
+.cc small{font-size:10px;font-weight:700;opacity:.85}
+.cc.live:not(.on){border-color:var(--green)}
+.cc.on{background:var(--gold);color:#1a1a1a;border-color:var(--gold);box-shadow:0 2px 10px rgba(0,0,0,.5)}
+.cc.ld{opacity:.75;font-weight:600;font-size:12px;border-style:dashed;cursor:default}
 .conc span{opacity:.75;font-size:13px}
 .lock{margin:26px 14px;padding:24px 16px;text-align:center;background:var(--card);border:1px solid var(--line);border-radius:18px}
 .lock .lk{font-size:46px;line-height:1}
@@ -706,6 +713,7 @@ async function pool(items, n, fn){
 /* ricordo quali fogli sono tabulato/classifiche, così alle aperture successive non rileggo tutto l'elenco */
 function restoreMap(){
   if(S.mapLoaded) return; S.mapLoaded = true;
+  try{ const tl = JSON.parse(localStorage.getItem("toto_tablist")||"null"); if(tl && Array.isArray(tl.list) && Date.now()-tl.t < 7*864e5) S.tabList = tl.list; }catch(e){}
   try{
     const j = JSON.parse(localStorage.getItem("toto_map")||"null");
     if(j && j.v===1 && j.map && Date.now()-j.t < 7*864e5){
@@ -799,6 +807,7 @@ async function loadAllInner(){
   const first = !S.ready; S.ready = true;
   if(changed || first) render(); else refreshInfo();
   saveMap();
+  if(!S.tabScanning && !S.tabScanT){ S.tabScanT = Date.now(); scanTabs(); }      /* elenco dei concorsi: parte subito, in sottofondo */
   dbgPanel();
   if(S.sheets.length && Date.now()-(S.td||0) > 10*60000 && !S.checking){ S.checking = true; checkNewSheets().finally(()=>{ S.checking = false; }); }
 }
@@ -963,15 +972,30 @@ const concLabel = d => d.concNum ? "Concorso "+d.concNum : (d.concRaw || "");
 function curTab(){ return (S.sel && S.tabCache[S.sel]) ? S.tabCache[S.sel].data : S.tabulato.data; }
 function isPast(){ return !!(S.sel && S.tabCache[S.sel]); }
 function tabSelector(){
-  if(S.tabList.length < 2) return "";
+  const cd = S.tabulato && S.tabulato.data;
+  const list = S.tabList.length ? S.tabList : [{gid:"cur", cur:true, label:(cd && concLabel(cd)) || "Concorso attuale"}];
   const cur = S.sel || "cur";
-  return '<select class="tsel" onchange="selTab(this.value)" aria-label="Scegli il concorso">' + S.tabList.map(t=>{
-    const v = t.cur ? "cur" : t.gid;
-    return '<option value="'+esc(v)+'"'+(v===cur?" selected":"")+'>'+esc(t.label)+(t.cur?" · in corso":"")+'</option>';
-  }).join("") + '</select>';
+  return '<div class="cch" role="tablist" aria-label="Scegli il concorso">' + list.map(t=>{
+    const v = t.cur ? "cur" : t.gid, on = v===cur, lb = t.cur && cd && concLabel(cd) ? concLabel(cd) : t.label;
+    return '<button class="cc'+(on?" on":"")+(t.cur?" live":"")+'" role="tab" aria-selected="'+on+'" data-v="'+esc(v)+'" onclick="selTab(this.dataset.v)">'+esc(lb)+(t.cur?'<small>in corso</small>':'')+'</button>';
+  }).join("") + (S.tabScanning && S.tabList.length<2 ? '<span class="cc ld">⏳ altri concorsi…</span>' : '') + '</div>';
 }
+function centerChip(){
+  const on = document.querySelector(".cch .cc.on"); if(!on) return;
+  const w = on.parentNode; w.scrollLeft = on.offsetLeft - (w.clientWidth - on.clientWidth)/2;
+}
+function saveTabList(){ try{ localStorage.setItem("toto_tablist", JSON.stringify({t:Date.now(), list:S.tabList})); }catch(e){} }
 async function selTab(v){
   S.sel = (v==="cur") ? null : v; S.selErr = "";
+  if(S.sel && !S.tabCache[S.sel] && !/^s:/.test(S.sel)){          /* foglio pubblicato di un concorso precedente, non ancora letto */
+    S.loadingTab = true; render();
+    try{
+      const d = parseTab(await csv(S.sel));
+      if(!d) throw new Error("formato del foglio non riconosciuto");
+      S.tabCache[S.sel] = {data:d};
+    }catch(e){ S.selErr = e.message; }
+    S.loadingTab = false;
+  }
   if(S.sel && !S.tabCache[S.sel] && /^s:/.test(S.sel)){          /* tabulato archiviato letto tramite lo script (anche se il foglio è nascosto) */
     S.loadingTab = true; render();
     try{
@@ -999,7 +1023,7 @@ async function scanTabs(){
           const cd0 = S.tabulato.data;
           list.push({gid:(S.map&&S.map.tabulato)||"cur", name:"corrente", num:+cd0.concNum||0, label:cd0.concNum ? "Concorso "+cd0.concNum : "Concorso attuale", cur:true});
           list.sort((a,b)=>(b.num-a.num) || (b.cur-a.cur) || String(a.label).localeCompare(String(b.label),"it"));
-          S.tabList = list.length>1 ? list : []; S.tabScanT = Date.now(); S.tabScanning = false;
+          S.tabList = list.length>1 ? list : []; saveTabList(); S.tabScanT = Date.now(); S.tabScanning = false;
           const curNum0 = +(S.tabulato.data.concNum)||0, maxO = Math.max.apply(null, [0].concat(list.filter(x=>!x.cur).map(x=>x.num)));
           if(maxO > curNum0 && S.map && S.map.tabulato){ delete S.map.tabulato; S.skip = {}; S.sheets = []; S.tabScanT = 0; await loadAll(); return; }   /* è comparso un concorso più recente */
           if(cur===2) render();
@@ -1027,7 +1051,7 @@ async function scanTabs(){
     const cd = S.tabulato.data;
     list.push({gid:curGid||"cur", name:"corrente", num:+cd.concNum||0, label:cd.concNum ? "Concorso "+cd.concNum : "Concorso attuale", cur:true});
     list.sort((a,b)=>(b.num-a.num) || (b.cur-a.cur) || String(a.label).localeCompare(String(b.label),"it"));
-    S.tabList = list.length>1 ? list : []; S.tabCache = cache;
+    S.tabList = list.length>1 ? list : []; saveTabList(); S.tabCache = cache;
     const curNum = +(S.tabulato.data.concNum)||0, maxOther = Math.max.apply(null, [0].concat(list.filter(x=>!x.cur).map(x=>x.num)));
     if(maxOther > curNum && S.map && S.map.tabulato){ delete S.map.tabulato; S.skip = {}; S.sheets = []; S.tabScanT = 0; S.tabScanning = false; await loadAll(); return; }
   }catch(e){}
@@ -1036,8 +1060,7 @@ async function scanTabs(){
 }
 function concHeader(d){
   const l = concLabel(d), sel = tabSelector();
-  if(!l && !d.dataConc && !sel) return "";
-  return '<div class="conc"><b>'+esc(l)+'</b>'+(d.dataConc ? '<span>'+esc(d.dataConc)+'</span>' : "")+(isPast() ? '<span>archivio</span>' : "")+sel+'</div>';
+  return sel + ((l || d.dataConc) ? '<div class="conc"><b>'+esc(l)+'</b>'+(d.dataConc ? '<span>'+esc(d.dataConc)+'</span>' : "")+(isPast() ? '<span>archivio</span>' : "")+'</div>' : "");
 }
 /* ===== sezione Premi ===== */
 let pv = "g";
@@ -1090,8 +1113,9 @@ function viewPremi(){
   infoLine(rows.length);
 }
 function viewTabulato(){
+  requestAnimationFrame(centerChip);
   if(S.sel && !S.tabCache[S.sel]){          /* concorso scelto ma non ancora letto */
-    $("wrap").innerHTML = '<div class="conc">'+tabSelector()+'</div>' + (S.loadingTab ? '<div id="msg">⏳ Carico il tabulato…</div>' : '<div id="msg">⚠️ Non riesco a leggere questo concorso'+(S.selErr?': '+esc(S.selErr):'')+'.<br><small>Scegli un altro concorso dal menu.</small></div>');
+    $("wrap").innerHTML = tabSelector() + (S.loadingTab ? '<div id="msg">⏳ Carico il tabulato…</div>' : '<div id="msg">⚠️ Non riesco a leggere questo concorso'+(S.selErr?': '+esc(S.selErr):'')+'.<br><small>Scegli un altro concorso dal menu.</small></div>');
     infoLine(0); return;
   }
   if(!S.tabScanning && Date.now()-S.tabScanT > 30*60000){ S.tabScanT = Date.now(); scanTabs(); }   /* cerca i tabulati dei concorsi precedenti (al massimo ogni 30 minuti) */
@@ -1279,7 +1303,7 @@ function tabInfo(){
 function viewLock(ti){
   const pct = ti.expected ? Math.min(100, Math.round(ti.delivered*100/ti.expected)) : 0;
   const u = curLink(), link = /^https?:\/\//i.test(u) ? u : "";
-  let h = (S.tabList.length>1 ? '<div class="conc">'+tabSelector()+'</div>' : '') + '<div class="lock"><div class="lk">🔒</div><h2>Tabulato '+esc(concLabel(S.tabulato.data) || ti.turno)+' non ancora visibile</h2>';
+  let h = tabSelector() + '<div class="lock"><div class="lk">🔒</div><h2>Tabulato '+esc(concLabel(S.tabulato.data) || ti.turno)+' non ancora visibile</h2>';
   h += ti.mode==="hide" ? '<p>Il tabulato è stato nascosto dall\'organizzatore.</p>' : '<p>'+(CONFIG.TAB_UNLOCK==="tutti" ? 'Sarà visibile quando tutti i '+ti.expected+' partecipanti avranno consegnato i pronostici (o alla chiusura).' : 'Sarà visibile alla chiusura dei pronostici: fino ad allora puoi ancora modificare il tuo.')+'</p>';
   if(ti.mode!=="hide") h += '<div class="prog"><i style="width:'+pct+'%"></i></div><div class="cnt">Consegnati '+ti.delivered+' su '+ti.expected+'</div>';
   if(link) h += '<a class="btnl" href="'+esc(link)+'" target="_blank" rel="noopener">📝 Inserisci i pronostici</a>';
